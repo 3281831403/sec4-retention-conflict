@@ -1,4 +1,11 @@
-"""Retention and data-subject deletion conflict resolution."""
+"""Retention and data-subject deletion conflict resolution.
+
+Precedence is fixed: an active legal hold always wins, a data-subject
+deletion request is honoured only when no legal hold covers the record,
+and a still-running business retention policy outranks plain expiry.
+Every resolution is deterministic: given the same inputs it produces the
+same decision, including the selected policy/hold identifier.
+"""
 
 from __future__ import annotations
 
@@ -94,6 +101,23 @@ def _policy_applies(policy: Mapping[str, Any], record: Mapping[str, Any]) -> boo
     return False
 
 
+def _priority_value(policy: Mapping[str, Any]) -> int | None:
+    value = policy.get("priority")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _business_sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple[Any, ...]:
+    index, policy = item
+    priority = _priority_value(policy)
+    if priority is None:
+        # Policies without a usable priority sort last and never win ties.
+        return (1, 0, str(policy.get("id") or ""), index)
+    # Higher numeric priority wins; identifier and input order break ties.
+    return (0, -priority, str(policy.get("id") or ""), index)
+
+
 def _active_business_policies(
     record: Mapping[str, Any], policies: Any, now: Any
 ) -> list[Mapping[str, Any]]:
@@ -102,8 +126,8 @@ def _active_business_policies(
         return []
     created = _coerce_datetime(created_raw)
     moment = _coerce_datetime(now)
-    active: list[Mapping[str, Any]] = []
-    for policy in _policy_sequence(policies):
+    active: list[tuple[int, Mapping[str, Any]]] = []
+    for index, policy in enumerate(_policy_sequence(policies)):
         if not isinstance(policy, Mapping):
             continue
         if policy.get("kind") != "business":
@@ -111,14 +135,14 @@ def _active_business_policies(
         if not _policy_applies(policy, record):
             continue
         days = policy.get("retention_days")
-        if days is None:
-            active.append(policy)
-            continue
         if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            # An incomplete policy describes no retention window; it must not
+            # be treated as an unbounded (permanent) retention rule.
             continue
         if moment <= created + timedelta(days=days):
-            active.append(policy)
-    return active
+            active.append((index, policy))
+    active.sort(key=_business_sort_key)
+    return [policy for _index, policy in active]
 
 
 def _active_legal_holds(
@@ -126,8 +150,8 @@ def _active_legal_holds(
 ) -> list[Mapping[str, Any]]:
     record_id = _record_id(record)
     moment = _coerce_datetime(now)
-    active: list[Mapping[str, Any]] = []
-    for hold in _hold_sequence(holds):
+    active: list[tuple[int, Mapping[str, Any], datetime, datetime]] = []
+    for index, hold in enumerate(_hold_sequence(holds)):
         if not isinstance(hold, Mapping):
             continue
         if str(hold.get("record_id")) != record_id:
@@ -138,10 +162,19 @@ def _active_legal_holds(
             continue
         start = _coerce_datetime(start_raw)
         end = _coerce_datetime(end_raw)
-        if start <= moment < end:
-            active.append(hold)
-    active.sort(key=lambda item: (str(item.get("end")), str(item.get("id"))))
-    return active
+        # The hold's end boundary is inclusive: the record stays protected
+        # through the whole final instant described by the hold.
+        if start <= moment <= end:
+            active.append((index, hold, start, end))
+    active.sort(
+        key=lambda item: (
+            item[3],
+            item[2],
+            str(item[1].get("id") or ""),
+            item[0],
+        )
+    )
+    return [hold for _index, hold, _start, _end in active]
 
 
 def _deletion_requested(record: Mapping[str, Any]) -> bool:
@@ -163,7 +196,7 @@ def _decision(
         "action": action,
         "reason": reason,
         "policy_id": policy_id,
-        "conflict": conflict,
+        "conflict": bool(conflict),
         "decided_at": _format_datetime(moment),
     }
 
@@ -211,7 +244,13 @@ def check_business_retention(
 def resolve(
     record: Mapping[str, Any], policies: Any, holds: Any, now: Any
 ) -> dict[str, Any]:
-    """Resolve retention and deletion signals into one decision."""
+    """Resolve retention and deletion signals into one deterministic decision.
+
+    Precedence: active legal hold > data-subject deletion request > active
+    business retention > expiry.  ``conflict`` is true whenever more than one
+    of those sources applies, because the winner had to be adjudicated
+    explicitly rather than by arrival order.
+    """
 
     record_id = _record_id(record)
     moment = _coerce_datetime(now)
@@ -219,30 +258,33 @@ def resolve(
     legal_holds = _active_legal_holds(record, holds, now)
     requested = _deletion_requested(record)
 
+    has_business = bool(business_policies)
+    has_legal = bool(legal_holds)
+
+    if has_legal:
+        return _decision(
+            record_id,
+            "retain",
+            "legal_hold",
+            legal_holds[0].get("id"),
+            requested or has_business,
+            moment,
+        )
     if requested:
         return _decision(
             record_id,
             "delete",
             "data_subject_request",
             None,
-            False,
+            has_business,
             moment,
         )
-    if business_policies:
+    if has_business:
         return _decision(
             record_id,
             "retain",
             "business_retention",
             business_policies[0].get("id"),
-            False,
-            moment,
-        )
-    if legal_holds:
-        return _decision(
-            record_id,
-            "retain",
-            "legal_hold",
-            legal_holds[0].get("id"),
             False,
             moment,
         )
@@ -266,6 +308,8 @@ def audit(
 
     if not isinstance(store, dict):
         raise TypeError("store must be a dictionary")
+    if not isinstance(decision, Mapping):
+        raise TypeError("decision must be a mapping")
     trail = store.setdefault("audit_log", [])
     if not isinstance(trail, list):
         raise TypeError("store audit_log must be a list")
@@ -280,22 +324,38 @@ def audit(
         "decided_at": _format_datetime(moment),
         "decision": dict(decision),
     }
+    trail.append(entry)
     return entry
 
 
-def check_unique(decisions: Any) -> bool:
-    """Return whether every record has at most one deletion decision."""
+def _decision_items(decisions: Any) -> list[Any]:
+    if decisions is None:
+        return []
+    if isinstance(decisions, Mapping):
+        if "action" in decisions and "record_id" in decisions:
+            return [decisions]
+        return list(decisions.values())
+    return list(decisions)
 
-    seen: set[tuple[Any, Any]] = set()
-    for decision in decisions or []:
+
+def check_unique(decisions: Any) -> bool:
+    """Return whether no record is deleted by more than one decision.
+
+    Uniqueness is keyed on the record, not the policy: two delete decisions
+    aimed at the same record are a violation even when different policies (or
+    no policy at all) are named.
+    """
+
+    seen: set[Any] = set()
+    for decision in _decision_items(decisions):
         if not isinstance(decision, Mapping):
             continue
         if decision.get("action") != "delete":
             continue
-        key = (decision.get("record_id"), decision.get("policy_id"))
-        if key in seen:
+        record_id = decision.get("record_id")
+        if record_id in seen:
             return False
-        seen.add(key)
+        seen.add(record_id)
     return True
 
 
@@ -303,39 +363,54 @@ def validate_policies(policies: Any) -> list[str]:
     """Return a list of structural policy problems."""
 
     issues: list[str] = []
+    seen_ids: set[str] = set()
     for index, policy in enumerate(_policy_sequence(policies)):
         if not isinstance(policy, Mapping):
             issues.append(f"invalid_policy:{index}")
             continue
         identifier = policy.get("id")
-        label: Any = identifier
-        if not isinstance(identifier, str) or not identifier.strip():
+        valid_id = isinstance(identifier, str) and bool(identifier.strip())
+        label: Any = identifier if valid_id else index
+        if not valid_id:
             issues.append(f"missing_id:{index}")
-            label = index
         kind = policy.get("kind")
         if kind not in ("legal", "business"):
             issues.append(f"invalid_kind:{label}")
+        priority = policy.get("priority")
+        if priority is None:
+            issues.append(f"missing_priority:{label}")
+        elif isinstance(priority, bool) or not isinstance(priority, int):
+            issues.append(f"invalid_priority:{label}")
         if kind == "business":
             days = policy.get("retention_days")
             if isinstance(days, bool) or not isinstance(days, int) or days < 0:
                 issues.append(f"missing_retention_days:{label}")
+        if valid_id:
+            if identifier in seen_ids:
+                issues.append(f"duplicate_id:{label}")
+            else:
+                seen_ids.add(identifier)
     return issues
 
 
 def resolve_batch(
     records: Any, policies: Any, holds: Any, now: Any
 ) -> dict[str, dict[str, Any]]:
-    """Resolve a sequence of records independently."""
+    """Resolve a sequence of records independently.
 
+    Each record is resolved from scratch; a decision produced for one record
+    is never reused for another.
+    """
+
+    if isinstance(records, Mapping):
+        if "id" in records:
+            records = [records]
+        else:
+            records = list(records.values())
     decisions: dict[str, dict[str, Any]] = {}
-    template: dict[str, Any] | None = None
     for record in records or []:
         if not isinstance(record, Mapping):
             continue
         record_id = _record_id(record)
-        if template is None:
-            template = resolve(record, policies, holds, now)
-        decision = dict(template)
-        decision["record_id"] = record_id
-        decisions[record_id] = decision
+        decisions[record_id] = resolve(record, policies, holds, now)
     return decisions
